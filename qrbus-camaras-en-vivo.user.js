@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         QRBus · Cámaras en vivo
 // @namespace    qrbus-camaras-en-vivo
-// @version      0.9.0
+// @version      0.9.4
 // @updateURL    https://raw.githubusercontent.com/operadoruno/qrbus-scripts/main/qrbus-camaras-en-vivo.user.js
 // @downloadURL  https://raw.githubusercontent.com/operadoruno/qrbus-scripts/main/qrbus-camaras-en-vivo.user.js
 // @description  Botón de cámara en cada servicio de QRBus para ver el vídeo en vivo de la unidad sin salir de la pantalla.
@@ -12,6 +12,7 @@
 // @grant        GM_setValue
 // @grant        GM_deleteValue
 // @grant        GM_addValueChangeListener
+// @grant        unsafeWindow
 // @run-at       document-start
 // ==/UserScript==
 
@@ -23,7 +24,7 @@
     const ORIGEN_QRBUS = /^https:\/\/(?:[a-z0-9-]+\.)*qrbus\.com\.ar$/;
 
     const RUTA_MONITOREO = '/ftv/ft/realtime-monitoring';
-    const VERSION = '0.9.0';
+    const VERSION = '0.9.4';
 
     // Dato que comparten las pestañas a través del gestor de userscripts.
     const K_SESION = 'michelinSesion';       // { fecha, token, idioma }
@@ -101,10 +102,83 @@
             return;
         }
         const padre = location.ancestorOrigins?.[0];
-        // El reproductor de Michelin es otro iframe adentro del panel: ahí no se hace nada.
+        // El reproductor es otro iframe de Michelin adentro del panel.
+        if (padre === MICHELIN) return iniciarReproductorMichelin();
         if (!padre || !ORIGEN_QRBUS.test(padre) || window.parent !== window.top) return;
         usarSesionCompartida();
-        alTenerBody(() => abrirVideoEnMonitoreo(padre));
+        const mapa = seguirMapa();
+        alTenerBody(() => abrirVideoEnMonitoreo(padre, mapa));
+    }
+
+    // Chrome admite 16 dibujos WebGL entre todos los paneles; al pasarse, borra los más
+    // viejos y ese panel queda en blanco. Cada vídeo usa varios y el mapa de Monitoreo
+    // también, aunque quede tapado. Se anotan los del mapa para soltarlos mientras se ve
+    // solo el vídeo. De los del reproductor se ocupa iniciarReproductorMichelin.
+    function seguirMapa() {
+        const contextos = new Set(), soltados = new Map();
+        const prototipo = unsafeWindow.HTMLCanvasElement.prototype, original = prototipo.getContext;
+        prototipo.getContext = function (tipo, ...resto) {
+            const contexto = original.call(this, tipo, ...resto);
+            if (contexto && /webgl/i.test(tipo)) contextos.add(contexto);
+            return contexto;
+        };
+        return {
+            soltar(excepto) {
+                for (const contexto of contextos) {
+                    if (contexto.isContextLost() || excepto?.contains(contexto.canvas)) continue;
+                    const extension = contexto.getExtension('WEBGL_lose_context');
+                    if (!extension) continue;
+                    soltados.set(contexto, extension);
+                    extension.loseContext();
+                }
+            },
+            recuperar() {
+                for (const [contexto, extension] of soltados) if (contexto.isContextLost()) extension.restoreContext();
+                soltados.clear();
+            }
+        };
+    }
+
+    // El reproductor corre en su propio iframe de Michelin. Acá solo se mira si Chrome le
+    // apagó una cámara, para avisarlo. No se suelta ningún cuadro: uno que parece vacío
+    // puede ser una cámara que todavía está conectando.
+    function iniciarReproductorMichelin() {
+        const origenes = location.ancestorOrigins;
+        if (origenes?.[0] !== MICHELIN || !ORIGEN_QRBUS.test(origenes[1] ?? '')) return;
+        const cuadros = new Set(), conImagen = new WeakSet();
+
+        const lienzo = unsafeWindow.HTMLCanvasElement.prototype, original = lienzo.getContext;
+        lienzo.getContext = function (tipo, ...resto) {
+            const contexto = original.call(this, tipo, ...resto);
+            if (contexto && /webgl/i.test(tipo)) cuadros.add(contexto);
+            return contexto;
+        };
+        const esImagen = x => !!x && typeof x === 'object' &&
+              (x.byteLength ?? (x.videoWidth || x.displayWidth || x.width || 0) * 64) > 4096;
+        for (const clase of ['WebGLRenderingContext', 'WebGL2RenderingContext']) {
+            const prototipo = unsafeWindow[clase]?.prototype;
+            for (const metodo of prototipo ? ['texImage2D', 'texSubImage2D'] : []) {
+                const cargar = prototipo[metodo];
+                prototipo[metodo] = function (...datos) {
+                    if (!conImagen.has(this) && datos.some(esImagen)) conImagen.add(this);
+                    return cargar.apply(this, datos);
+                };
+            }
+        }
+
+        let anterior = '';
+        setInterval(() => {
+            let activos = 0, perdidos = 0;
+            for (const contexto of cuadros) {
+                if (!contexto.isContextLost()) activos++;
+                else if (contexto.canvas.isConnected && conImagen.has(contexto)) perdidos++;
+                else cuadros.delete(contexto);
+            }
+            const clave = activos + '|' + perdidos;
+            if (clave === anterior) return;
+            anterior = clave;
+            window.parent.postMessage({ tipo: 'qrbus-camaras-cuadros', activos, perdidos }, MICHELIN);
+        }, 500);
     }
 
     function compartirSesion() {
@@ -138,11 +212,11 @@
     // Hace el mismo recorrido que una persona en Monitoreo: buscar la unidad, abrir
     // el menú de los tres puntos y elegir "Vídeo en tiempo real". Conserva los
     // permisos y las validaciones de Michelin.
-    function abrirVideoEnMonitoreo(padre) {
+    function abrirVideoEnMonitoreo(padre, mapa) {
         const FILAS = '[role="tree"] [role="treeitem"], [id$="Vehicle"] .ant-tree-treenode';
         const NOMBRE_FT = '.ft-vehicle-tree-number-with-signal-vehicle';
         const ACCIONES = '.normal-vehicle-operate-comp, .poppy-tree-sticky-right, ' +
-            '.material-async-starry-tree-node-default-content > .right';
+              '.material-async-starry-tree-node-default-content > .right';
         const BOTON = 'a, button, [role="button"], [aria-haspopup], [aria-describedby], [aria-controls]';
         const VENTANA_VIDEO = '.draggable-container-parent, .modal-container-parent';
 
@@ -150,14 +224,20 @@
         let interno = null, paso = 'pagina', desde = Date.now(), buscado = 0, icono = null, huboVideo = false;
         let anterior = '';
 
-        function informar(estado, detalle = '') {
-            const clave = estado + '|' + detalle;
+        function informar(estado, detalle = '', perdidos = 0) {
+            const clave = estado + '|' + detalle + '|' + perdidos;
             if (clave === anterior) return;
             anterior = clave;
-            window.parent.postMessage({ tipo: 'qrbus-camaras', estado, detalle }, padre);
+            window.parent.postMessage({ tipo: 'qrbus-camaras', estado, detalle, perdidos }, padre);
         }
         function pasar(nuevo) { paso = nuevo; desde = Date.now(); }
         const demora = () => Date.now() - desde;
+
+        const cuadros = new WeakMap();   // iframe del reproductor -> uso de WebGL
+        window.addEventListener('message', e => {
+            if (e.data?.tipo !== 'qrbus-camaras-cuadros' || !e.source || e.source === window.parent) return;
+            cuadros.set(e.source, { activos: Number(e.data.activos), perdidos: Number(e.data.perdidos) });
+        });
 
         window.addEventListener('message', e => {
             if (e.source !== window.parent || e.origin !== padre || e.data?.tipo !== 'qrbus-camaras-ver') return;
@@ -204,7 +284,7 @@
             return [...document.querySelectorAll(FILAS)].find(fila => {
                 if (!visible(fila) || fila.querySelector('[role="group"]')) return false;
                 const nombre = fila.querySelector(NOMBRE_FT) || fila.querySelector('.vehicle-tree-number') ||
-                    fila.querySelector('.vehicle-node-wrapper') || fila.querySelector('.poppy-tree-title, .ant-tree-title') || fila;
+                      fila.querySelector('.vehicle-node-wrapper') || fila.querySelector('.poppy-tree-title, .ant-tree-title') || fila;
                 return numeroInterno(nombre.textContent.trim().replace(/^4G\s*/i, '')) === interno;
             });
         }
@@ -218,7 +298,7 @@
         function pasarMouse(elemento, entrar) {
             const tipo = entrar ? 'over' : 'out', r = elemento.getBoundingClientRect();
             const opciones = { bubbles: true, cancelable: true, composed: true, relatedTarget: null,
-                clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+                              clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
             elemento.dispatchEvent(new PointerEvent('pointer' + tipo, { ...opciones, pointerType: 'mouse' }));
             elemento.dispatchEvent(new MouseEvent('mouse' + tipo, opciones));
             elemento.dispatchEvent(new MouseEvent(entrar ? 'mouseenter' : 'mouseleave', { ...opciones, bubbles: false }));
@@ -229,7 +309,7 @@
             if (puntosFT) return puntosFT;
             const zona = fila.querySelector('.normal-vehicle-operate-comp') || fila.querySelector(ACCIONES) || fila;
             const encontrado = zona.querySelector('a[data-v-4ba04f6a], svg.icon_more_svg__icon, ' +
-                'svg path[d^="M512 938.624c-53.184"], [data-icon="more"], [aria-haspopup="menu"], a > span[style*="contents"]');
+                                                  'svg path[d^="M512 938.624c-53.184"], [data-icon="more"], [aria-haspopup="menu"], a > span[style*="contents"]');
             if (encontrado) return encontrado.closest(BOTON) || encontrado.closest('svg') || encontrado;
             // El tercer control, después de Favoritos y Detalles, abre el menú. Solo recibe hover.
             const controles = [...zona.querySelectorAll(BOTON)].filter(el => !el.parentElement.closest(BOTON));
@@ -253,13 +333,14 @@
         function opcionDeVideo(grupo) {
             const acciones = grupo.querySelectorAll('.operation-item, [role="menuitem"]');
             return [...(acciones.length ? acciones : grupo.querySelectorAll('div, span, a, li, button'))].find(el =>
-                /^(?:v[ií]deo en tiempo real|real-?\s?time video)$/i.test(el.textContent.trim().replace(/\s+/g, ' ')) &&
-                !el.closest('[aria-disabled="true"], [disabled], .disabled, [hidden]') && visible(el));
+                                                                                                               /^(?:v[ií]deo en tiempo real|real-?\s?time video)$/i.test(el.textContent.trim().replace(/\s+/g, ' ')) &&
+                                                                                                               !el.closest('[aria-disabled="true"], [disabled], .disabled, [hidden]') && visible(el));
         }
 
         function fallar(motivo) {
             if (icono?.isConnected) pasarMouse(icono, false);
             pasar('fin');
+            mapa.recuperar();
             informar('fallo', motivo);
         }
 
@@ -281,7 +362,7 @@
             },
             resultado() {
                 const item = [...document.querySelectorAll('.multi-search-dropdown .module-list-item')]
-                    .find(el => visible(el) && numeroInterno(el.textContent) === interno);
+                .find(el => visible(el) && numeroInterno(el.textContent) === interno);
                 if (item) {
                     // Michelin elige el resultado al presionar, no al soltar.
                     item.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
@@ -330,6 +411,7 @@
                 }
                 video.click();
                 pasarMouse(icono, false);
+                if (soloVideo) mapa.soltar(); // Antes de que arranquen los vídeos.
                 pasar('reproductor');
             },
             reproductor() {
@@ -343,12 +425,20 @@
         function revisar() {
             reloj = setTimeout(revisar, interno && paso !== 'fin' ? 60 : 250);
             const video = buscarReproductor();
-            if (video && soloVideo) aislar(reproductor = video, esMensaje);
-            else if (reproductor) aislar(reproductor = null);
+            if (video && soloVideo) {
+                aislar(reproductor = video, esMensaje);
+                mapa.soltar(video);
+            } else if (reproductor) {
+                aislar(reproductor = null);
+                mapa.recuperar();
+            }
             if (video) {
                 huboVideo = true;
                 paso = 'fin';
-                return informar('video', video.id || video.className);
+                const uso = cuadros.get(video.contentWindow);
+                return informar('video', uso
+                                ? `cuadros activos ${uso.activos}, perdidos ${uso.perdidos}`
+                                : video.id || video.className, uso?.perdidos);
             }
             if (huboVideo) return informar('cerrado');
             if (location.pathname.startsWith('/login')) return informar('login');
@@ -415,7 +505,7 @@
             }
 
             const unidad = [...document.querySelectorAll('.device-item')].find(el =>
-                numeroInterno(el.querySelector('.device-name')?.textContent) === pedido.interno);
+                                                                               numeroInterno(el.querySelector('.device-name')?.textContent) === pedido.interno);
             if (!unidad) {
                 if (!desplegados && document.querySelector('.group-container')) {
                     desplegados = true;
@@ -529,13 +619,13 @@
             }
 
             const cargando = !!desde && !huboVideo && Date.now() - desde < ESPERA_MAXIMA &&
-                !document.querySelector('.cdk-overlay-container mat-dialog-container');
+                  !document.querySelector('.cdk-overlay-container mat-dialog-container');
             espera.hidden = !cargando;
             const fallo = !!desde && !huboVideo && !cargando && !avisoCerrado;
             barra.hidden = !grilla && !fallo;
             barra.classList.toggle('qcv-s-arriba', !!aislada);
             const mensaje = grilla ? (solo ? 'Cámaras en vivo · Surfsight' : '')
-                : 'No se abrieron las cámaras del interno ' + interno + '. Podés buscarlo acá mismo.';
+            : 'No se abrieron las cámaras del interno ' + interno + '. Podés buscarlo acá mismo.';
             const accion = grilla ? (solo ? '◱ Ver Surfsight completo' : '◱ Ver solo las cámaras') : 'Cerrar aviso';
             if (texto.textContent !== mensaje) texto.textContent = mensaje;
             if (boton.textContent !== accion) boton.textContent = accion;
@@ -644,6 +734,9 @@
         const BOTON = 'qcv-boton';
         const K_POSICION = 'qrbusCamaras.panel';
         const MAXIMO = 4;            // Unidades abiertas a la vez.
+        const MAXIMO_MICHELIN = 3;   // Con cuatro, Chrome apaga cámaras por su límite de WebGL.
+        const lugarMichelin = () => paneles.length < MAXIMO &&
+              paneles.filter(p => p.proveedor === 'Michelin').length < MAXIMO_MICHELIN;
         const paneles = [];          // El último es el que está adelante.
         const barraPaneles = crearBarraPaneles();
 
@@ -661,7 +754,7 @@
         }
 
         const proveedorDe = interno => !interno ? null :
-            unidades.michelin[interno] ? 'Michelin' : unidades.surfsight[interno] ? 'Surfsight' : null;
+        unidades.michelin[interno] ? 'Michelin' : unidades.surfsight[interno] ? 'Surfsight' : null;
 
         function pintar() {
             dejarEspacio(); // QRBus puede haber creado la tabla de nuevo.
@@ -695,7 +788,7 @@
         function ubicar(boton, celda) {
             if (getComputedStyle(celda).position === 'static') celda.style.position = 'relative';
             const recuadro = celda.querySelector('.confirmado') ??
-                [...celda.children].find(el => el !== boton && numeroInterno(el.textContent));
+                  [...celda.children].find(el => el !== boton && numeroInterno(el.textContent));
             const c = celda.getBoundingClientRect();
             const fin = recuadro ? recuadro.getBoundingClientRect().right - c.left : c.width - 20;
             const izquierda = Math.round(fin) + 'px';
@@ -721,7 +814,7 @@
             const tabla = fila?.closest('table, .mat-table');
             if (!tabla) return '';
             const titulos = [...tabla.querySelectorAll('th, .mat-header-cell')]
-                .map(t => t.textContent.trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase());
+            .map(t => t.textContent.trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase());
             const celdas = [...fila.querySelectorAll('td, .mat-cell')];
             const valor = nombre => {
                 const i = titulos.findIndex(t => t.startsWith(nombre));
@@ -824,7 +917,7 @@
                 panel.el.style.width = ancho + 'px';
                 panel.el.style.height = alto + 'px';
                 mover(panel.el, margen + (i % columnas) * (ancho + espacio),
-                    innerHeight - margen - (filas - fila) * alto - (filas - fila - 1) * espacio);
+                      innerHeight - margen - (filas - fila) * alto - (filas - fila - 1) * espacio);
             });
         }
 
@@ -925,7 +1018,7 @@
         let reserva = null;
 
         function prepararReserva() {
-            if (reserva || paneles.length >= MAXIMO || !GM_getValue(K_SESION, null)?.token) return;
+            if (reserva || !lugarMichelin() || !GM_getValue(K_SESION, null)?.token) return;
             reserva = { proveedor: 'Michelin', soloVideo: true };
             crearPanel(reserva);
             reserva.el.classList.add('qcv-reserva');
@@ -968,6 +1061,10 @@
             }
             if (paneles.length >= MAXIMO) {
                 actualizarBarra('Ya hay ' + MAXIMO + ' unidades abiertas. Cerrá una para ver el ' + interno + '.');
+                return;
+            }
+            if (proveedor === 'Michelin' && !lugarMichelin()) {
+                actualizarBarra('Ya hay ' + MAXIMO_MICHELIN + ' unidades Michelin abiertas, el máximo. Cerrá una para ver el ' + interno + '.');
                 return;
             }
             const panel = (proveedor === 'Michelin' && tomarReserva()) || {};
@@ -1050,7 +1147,7 @@
             panel.iframe.contentWindow.postMessage({ tipo: 'qrbus-camaras-ver', interno, soloVideo }, MICHELIN);
         }
 
-        function mostrarEstado(panel, estado, detalle) {
+        function mostrarEstado(panel, estado, detalle, perdidos = 0) {
             panel.estado = estado;
             panel.el.querySelector('.qcv-titulo').title = 'Cámaras en vivo ' + VERSION +
                 (estado === 'video' ? ' · ' + detalle : '');
@@ -1058,13 +1155,14 @@
             panel.el.querySelector('.qcv-espera').hidden = estado !== 'cargando';
             const surfsight = panel.proveedor === 'Surfsight';
             p.textContent = {
+                video: perdidos ? 'Chrome apagó una cámara de esta unidad por falta de lugar. Cerrá otra unidad y tocá ↻.' : '',
                 sesion: 'Falta la sesión de Surfsight. Recargá su pestaña con la sesión iniciada, o tocá ↗ para abrirla. El vídeo se abre solo.',
                 login: 'Iniciá sesión en Michelin en este panel. Después se abre el vídeo.',
                 elegir: 'La unidad tiene varios equipos. Elegí cuál ver en el menú.',
                 cerrado: 'El vídeo se cerró. Tocá ↻ para volver a abrirlo.',
                 fallo: 'No se pudo abrir el vídeo: ' + detalle + (surfsight
-                    ? '. Reintentá con ↻ o abrilo en Surfsight con ↗.'
-                    : '. Podés buscar la unidad acá mismo o reintentar con ↻.')
+                                                                  ? '. Reintentá con ↻ o abrilo en Surfsight con ↗.'
+                                                                  : '. Podés buscar la unidad acá mismo o reintentar con ↻.')
             }[estado] ?? '';
             p.hidden = !p.textContent;
             ajustar(panel);
@@ -1093,13 +1191,13 @@
 
         // De qué panel viene un mensaje.
         const panelDe = (e, proveedor) => [...paneles, ...(reserva ? [reserva] : [])].find(p =>
-            p.proveedor === proveedor && p.iframe && p.iframe.contentWindow === e.source);
+                                                                                           p.proveedor === proveedor && p.iframe && p.iframe.contentWindow === e.source);
 
         window.addEventListener('message', e => {
             if (e.origin !== MICHELIN || e.data?.tipo !== 'qrbus-camaras') return;
             const panel = panelDe(e, 'Michelin');
             if (!panel) return;
-            mostrarEstado(panel, String(e.data.estado), String(e.data.detalle ?? ''));
+            mostrarEstado(panel, String(e.data.estado), String(e.data.detalle ?? ''), Number(e.data.perdidos) || 0);
             pedirVideo(panel);
             if (e.data.estado === 'video' && !panel.visto) {
                 panel.visto = true;
