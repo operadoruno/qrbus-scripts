@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         QRBus · Cámaras en vivo
 // @namespace    qrbus-camaras-en-vivo
-// @version      0.8.2
+// @version      0.9.0
 // @updateURL    https://raw.githubusercontent.com/operadoruno/qrbus-scripts/main/qrbus-camaras-en-vivo.user.js
 // @downloadURL  https://raw.githubusercontent.com/operadoruno/qrbus-scripts/main/qrbus-camaras-en-vivo.user.js
 // @description  Botón de cámara en cada servicio de QRBus para ver el vídeo en vivo de la unidad sin salir de la pantalla.
@@ -23,7 +23,7 @@
     const ORIGEN_QRBUS = /^https:\/\/(?:[a-z0-9-]+\.)*qrbus\.com\.ar$/;
 
     const RUTA_MONITOREO = '/ftv/ft/realtime-monitoring';
-    const VERSION = '0.8.2';
+    const VERSION = '0.9.0';
 
     // Dato que comparten las pestañas a través del gestor de userscripts.
     const K_SESION = 'michelinSesion';       // { fecha, token, idioma }
@@ -161,7 +161,11 @@
 
         window.addEventListener('message', e => {
             if (e.source !== window.parent || e.origin !== padre || e.data?.tipo !== 'qrbus-camaras-ver') return;
-            interno ??= numeroInterno(e.data.interno);
+            if (!interno && (interno = numeroInterno(e.data.interno))) {
+                desde = Date.now(); // La página pudo estar preparada desde antes.
+                clearTimeout(reloj);
+                revisar();
+            }
             soloVideo = e.data.soloVideo !== false;
         });
 
@@ -334,7 +338,10 @@
             fin() {}
         };
 
-        setInterval(() => {
+        // Mientras abre el vídeo revisa seguido, para no sumar esperas entre pasos.
+        let reloj = 0;
+        function revisar() {
+            reloj = setTimeout(revisar, interno && paso !== 'fin' ? 60 : 250);
             const video = buscarReproductor();
             if (video && soloVideo) aislar(reproductor = video, esMensaje);
             else if (reproductor) aislar(reproductor = null);
@@ -347,7 +354,8 @@
             if (location.pathname.startsWith('/login')) return informar('login');
             if (paso !== 'fin') informar('cargando');
             if (interno) PASOS[paso]();
-        }, 250);
+        }
+        revisar();
     }
 
     // ============================================================
@@ -563,6 +571,17 @@
                 return (await respuesta.json()).data ?? [];
             }
 
+            // Se descarga mientras se busca la unidad. Si falla, se avisa al llegar a usarlo.
+            const cargado = new Promise((listo, error) => {
+                const s = document.createElement('script');
+                s.type = 'module';
+                s.src = reproductor;
+                s.onload = listo;
+                s.onerror = () => error(new Error('no se pudo cargar el reproductor de Surfsight'));
+                document.head.append(s);
+            });
+            cargado.catch(() => {});
+
             const equipos = await consultar(`/organizations/${org}/devices?name=${encodeURIComponent(interno)}`);
             if (!equipos) return;
             const propios = equipos.filter(d => d.imei && String(d.name ?? '').trim().match(/^\d+/)?.[0] === interno);
@@ -576,14 +595,7 @@
             const ids = [...new Set(camaras.map(c => Number(c.cameraId)).filter(Boolean))].sort((a, b) => a - b);
             if (!ids.length) throw new Error('la unidad no tiene cámaras transmitiendo');
 
-            await new Promise((listo, error) => {
-                const s = document.createElement('script');
-                s.type = 'module';
-                s.src = reproductor;
-                s.onload = listo;
-                s.onerror = () => error(new Error('no se pudo cargar el reproductor de Surfsight'));
-                document.head.append(s);
-            });
+            await cargado;
             for (const id of ids) {
                 const video = document.createElement('lytx-live-video');
                 const datos = {
@@ -905,6 +917,46 @@
             });
         }
 
+        // Lo más lento de Michelin es cargar su página. Se prepara una, sin vídeo y sin
+        // mostrarla, cuando es probable que se use: al acercar el mouse a una unidad y
+        // después de abrir otra. Si no se usa en un minuto se descarta, para no dejar
+        // a Michelin abierto de fondo.
+        const VIDA_RESERVA = 60000;
+        let reserva = null;
+
+        function prepararReserva() {
+            if (reserva || paneles.length >= MAXIMO || !GM_getValue(K_SESION, null)?.token) return;
+            reserva = { proveedor: 'Michelin', soloVideo: true };
+            crearPanel(reserva);
+            reserva.el.classList.add('qcv-reserva');
+            reserva.el.inert = true;
+            cargar(reserva);
+            reserva.vida = setTimeout(descartarReserva, VIDA_RESERVA);
+        }
+
+        function tomarReserva() {
+            const lista = reserva;
+            if (!lista) return null;
+            reserva = null;
+            clearTimeout(lista.vida);
+            lista.el.classList.remove('qcv-reserva');
+            lista.el.inert = false;
+            return lista;
+        }
+
+        function descartarReserva() {
+            tomarReserva()?.el.remove();
+        }
+
+        let acercamiento = 0;
+        document.addEventListener('pointerover', e => {
+            clearTimeout(acercamiento);
+            const interno = numeroInterno(e.target.closest?.(CELDA)?.textContent);
+            if (proveedorDe(interno) !== 'Michelin' || paneles.some(p => p.interno === interno)) return;
+            // Pasar de largo por la lista no alcanza.
+            acercamiento = setTimeout(prepararReserva, 150);
+        });
+
         let contador = 0;
         function abrirPanel(interno, servicio, proveedor) {
             const abierto = paneles.find(p => p.interno === interno);
@@ -918,8 +970,9 @@
                 actualizarBarra('Ya hay ' + MAXIMO + ' unidades abiertas. Cerrá una para ver el ' + interno + '.');
                 return;
             }
-            const panel = { interno, proveedor, numero: ++contador };
-            crearPanel(panel);
+            const panel = (proveedor === 'Michelin' && tomarReserva()) || {};
+            Object.assign(panel, { interno, proveedor, numero: ++contador });
+            if (!panel.el) crearPanel(panel);
             paneles.push(panel);
             alFrente(panel);
             acomodarPaneles();
@@ -929,7 +982,10 @@
             panel.soloVideo = true;
             panel.el.querySelector('.qcv-titulo strong').textContent = 'Interno ' + interno;
             panel.el.querySelector('.qcv-titulo span').textContent = servicio;
-            cargar(panel);
+            if (panel.iframe) {
+                panel.iframe.title = 'Vídeo en vivo del interno ' + interno;
+                pedirVideo(panel);
+            } else cargar(panel);
             pintar();
         }
 
@@ -947,7 +1003,7 @@
         function cargar(panel) {
             const iframe = document.createElement('iframe');
             iframe.allow = 'autoplay; fullscreen';
-            iframe.title = 'Vídeo en vivo del interno ' + panel.interno;
+            iframe.title = 'Vídeo en vivo' + (panel.interno ? ' del interno ' + panel.interno : '');
             if (panel.proveedor === 'Surfsight') {
                 // Se escribe más abajo, cuando ya está en la página.
             } else {
@@ -990,6 +1046,7 @@
 
         function pedirVideo(panel) {
             const { interno, soloVideo } = panel;
+            if (!interno) return; // Todavía está en reserva.
             panel.iframe.contentWindow.postMessage({ tipo: 'qrbus-camaras-ver', interno, soloVideo }, MICHELIN);
         }
 
@@ -1024,6 +1081,7 @@
             clearTimeout(panel.limite);
             panel.el.remove(); // Al quitar el iframe se corta la transmisión.
             paneles.splice(i, 1);
+            if (!paneles.length) descartarReserva();
             acomodarPaneles();
             // Con una sola unidad no está la barra para volver a mostrarla.
             ocultarPaneles(ocultos && paneles.length > 1);
@@ -1034,7 +1092,7 @@
         window.addEventListener('resize', () => { acomodarPaneles(); dejarEspacio(); });
 
         // De qué panel viene un mensaje.
-        const panelDe = (e, proveedor) => paneles.find(p =>
+        const panelDe = (e, proveedor) => [...paneles, ...(reserva ? [reserva] : [])].find(p =>
             p.proveedor === proveedor && p.iframe && p.iframe.contentWindow === e.source);
 
         window.addEventListener('message', e => {
@@ -1043,6 +1101,10 @@
             if (!panel) return;
             mostrarEstado(panel, String(e.data.estado), String(e.data.detalle ?? ''));
             pedirVideo(panel);
+            if (e.data.estado === 'video' && !panel.visto) {
+                panel.visto = true;
+                prepararReserva(); // Por si se abre otra unidad.
+            }
         });
 
         window.addEventListener('message', e => {
@@ -1065,6 +1127,7 @@
         });
 
         GM_addValueChangeListener(K_SESION, (_clave, _antes, ahora) => {
+            descartarReserva(); // Se había preparado con la sesión anterior.
             if (ahora) paneles.filter(p => p.estado === 'login').forEach(cargar);
         });
 
@@ -1136,7 +1199,7 @@
                 background: rgba(255,255,255,.18); color: inherit; cursor: pointer;
             }
             .qcv-barra button:hover, .qcv-barra button:focus-visible { background: rgba(255,255,255,.32); }
-            .qcv-ocultos .qcv-panel { opacity: 0; pointer-events: none; }
+            .qcv-panel.qcv-reserva, .qcv-ocultos .qcv-panel { opacity: 0; pointer-events: none; }
             .qcv-moviendo .qcv-panel iframe { pointer-events: none; }
         `;
         document.head.append(estilo);
